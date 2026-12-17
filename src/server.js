@@ -37,6 +37,55 @@ let controlOperation = Promise.resolve();
 let lastAutoAdvanceAt = 0;      // ??????????? 8765 ??????????
 const AUTO_ADVANCE_DEDUP_MS = 2500;
 
+// 漫游续荐参数：改这几项时请同步 scripts/check-roaming.js 的断言。
+const ROAM_BATCH_SIZE = 8;           // C: 每批拉取 8 首（5~10 区间），降低撞重复推荐的概率
+const ROAM_PROBE_WINDOW = 8;         // 单次可播性探测窗口，与批量补齐保持一致
+const ROAM_DEDUP_WINDOW = 20;        // B: 去重只看最近 20 首，冷却后的旧歌可重新推荐
+const ROAM_REFILL_RETRY_MS = 30_000; // A: 暂无新可播歌时的后台重试间隔
+let roamRecentIds = new Set();       // 近期推荐/播放过的 id（B 的滑动窗口）
+let roamRefillTimer = null;          // A 的后台补歌重试定时器
+
+function noteRoamPlayed(id) {
+  roamRecentIds.add(String(id));
+  while (roamRecentIds.size > ROAM_DEDUP_WINDOW) {
+    roamRecentIds.delete(roamRecentIds.values().next().value);
+  }
+}
+function cancelRoamRefillRetry() {
+  if (roamRefillTimer) {
+    clearTimeout(roamRefillTimer);
+    roamRefillTimer = null;
+  }
+}
+function scheduleRoamRefillRetry(generation) {
+  cancelRoamRefillRetry();
+  roamRefillTimer = setTimeout(() => {
+    roamRefillTimer = null;
+    if (generation !== roamingGeneration || !serverRoaming.active || serverRoaming.error) return;
+    void serializeControl(async () => {
+      if (generation !== roamingGeneration || !serverRoaming.active || serverRoaming.error) return;
+      try {
+        const tracks = await getRoamingTracks();
+        let added = 0;
+        for (const track of tracks) {
+          if (roamRecentIds.has(String(track.id))) continue;
+          serverQueue.push(queueEntryFromState(track));
+          noteRoamPlayed(track.id);
+          added += 1;
+        }
+        if (added) {
+          bumpServerState();
+          console.error(`[netease-mcp] 漫游后台补歌成功：新增 ${added} 首`);
+        }
+      } catch (error) {
+        console.error(`[netease-mcp] 漫游后台补歌失败: ${String(error?.message ?? error)}`);
+        scheduleRoamRefillRetry(generation);
+      }
+    });
+  }, ROAM_REFILL_RETRY_MS);
+  roamRefillTimer.unref?.();
+}
+
 function bumpServerState() {
   serverStateVersion += 1;
   return serverStateVersion;
@@ -1324,6 +1373,8 @@ function buildQueueResponse(state) {
 
 function stopRoaming() {
   roamingGeneration += 1;
+  cancelRoamRefillRetry();
+  roamRecentIds = new Set();
   if (serverRoaming.active || serverRoaming.error) {
     serverRoaming = { active: false, error: "" };
     bumpServerState();
@@ -1332,11 +1383,32 @@ function stopRoaming() {
 
 async function getRoamingTracks() {
   const module = await neteaseModule(neteaseCliClientModule);
-  const result = await module.getApiClient().request("/v1/radio/get", {}, { crypto: "weapi" });
-  if (!Array.isArray(result?.data) || !result.data.length) {
-    throw new Error("私人漫游未返回歌曲，请检查网易云登录状态或稍后重试");
+  const client = module.getApiClient();
+  // C: 私人 FM 每次只返回 3 首，单次请求取不满一批。
+  // 连续推进推荐指针攒够 ROAM_BATCH_SIZE 首（实测连续请求零重复），
+  // 每批候选更多，撞上"整批都在去重窗口内"的概率显著下降。
+  const collected = [];
+  const localSeen = new Set();
+  const maxRequests = Math.ceil(ROAM_BATCH_SIZE / 3) + 1;
+  for (let requestIndex = 0; requestIndex < maxRequests && collected.length < ROAM_BATCH_SIZE; requestIndex++) {
+    const result = await client.request("/v1/radio/get", {}, { crypto: "weapi" });
+    if (!Array.isArray(result?.data)) {
+      if (requestIndex === 0) throw new Error("私人漫游未返回歌曲，请检查网易云登录状态或稍后重试");
+      break;
+    }
+    if (!result.data.length) {
+      if (requestIndex === 0) throw new Error("私人漫游未返回歌曲，请检查网易云登录状态或稍后重试");
+      break;
+    }
+    for (const track of result.data) {
+      const id = String(track?.id ?? "");
+      if (!/^\d+$/.test(id) || localSeen.has(id)) continue;
+      localSeen.add(id);
+      collected.push(track);
+      if (collected.length >= ROAM_BATCH_SIZE) break;
+    }
   }
-  return result.data.slice(0, 3).filter((track) => /^\d+$/.test(String(track?.id ?? ""))).map((track) => ({
+  return collected.map((track) => ({
     ...normalizeTrack(track),
     coverUrl: track.album?.picUrl ?? track.al?.picUrl ?? "",
   }));
@@ -1350,18 +1422,21 @@ async function playRoamingTrack(restart = false, trigger = "manual") {
   const generation = roamingGeneration;
   const queue = restart ? [] : [...serverQueue];
   let index = restart ? -1 : serverQueueIndex;
-  const seen = new Set(queue.map((track) => String(track.id)));
+  // B: 只把最近 ROAM_DEDUP_WINDOW 首纳入去重，冷却后的旧歌可以重新进池。
+  const seen = new Set(queue.slice(-ROAM_DEDUP_WINDOW).map((track) => String(track.id)));
   try {
     for (let attempt = 0; attempt < 2; attempt++) {
       if (index + 1 >= queue.length) {
         for (const track of await getRoamingTracks()) {
           if (seen.has(track.id)) continue;
           seen.add(track.id);
+          noteRoamPlayed(track.id);
           queue.push(queueEntryFromState(track));
         }
       }
       if (generation !== roamingGeneration) throw new Error("漫游操作已取消");
-      const candidates = queue.slice(index + 1, index + 4);
+      const candidates = queue.slice(index + 1, index + 1 + ROAM_PROBE_WINDOW);
+      if (!candidates.length) continue;
       const probes = await Promise.all(candidates.map((track) => probeTrackPlayable(track.id)));
       const selected = probes.findIndex((probe) => probe.ok);
       if (selected >= 0) {
@@ -1375,18 +1450,29 @@ async function playRoamingTrack(restart = false, trigger = "manual") {
         serverQueueIndex = selectedIndex - trimmed;
         serverPlayMode = "sequence";
         serverShuffleOrder = [];
+        cancelRoamRefillRetry();
         if (generation === roamingGeneration) serverRoaming = { active: true, error: "" };
         playerStatusCache = null;
         bumpServerState();
         return buildQueueResponse(state);
       }
       const failure = probes.find((probe) => probe.reason !== "vip");
+      // 网络/接口故障是真实错误，立即抛出并停止，与"暂时无新歌"的软恢复区分开。
       if (failure) throw new Error(failure.message || "漫游歌曲可播性检查失败，请检查网络");
       index += candidates.length;
     }
-    throw new Error("本轮漫游没有新的可播歌曲（重复推荐或会员/版权限制），请稍后重试");
+    // A: 候选暂时耗尽（重复推荐或整批 VIP）不再锁死自动推进。
+    // 保持漫游 active、error 置空，让服务端自动下一首继续运行，并后台延迟补歌。
+    if (generation !== roamingGeneration) throw new Error("漫游操作已取消");
+    const state = await readState();
+    serverRoaming = { active: true, error: "" };
+    scheduleRoamRefillRetry(generation);
+    bumpServerState();
+    console.error("[netease-mcp] 漫游暂无新可播歌曲，保持当前队列并在后台重试补歌");
+    return buildQueueResponse(state);
   } catch (error) {
     if (generation === roamingGeneration) {
+      cancelRoamRefillRetry();
       serverRoaming = { active: false, error: String(error.message ?? error) };
       bumpServerState();
     }

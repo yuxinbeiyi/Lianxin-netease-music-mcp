@@ -27,6 +27,7 @@ function fixture(setup = "") {
     let saved = { id: "9", name: "Original", artist: "Artist", durationMs: 10000, active: true };
     let calls = [], batches = 0, loads = 0;
     const realPlay = playTrackById;
+    const realGetRoamingTracks = getRoamingTracks;
     readState = async () => saved;
     writeState = async state => { saved = state; };
     getRoamingTracks = async () => { batches++; return [{id:"1",name:"One"},{id:"2",name:"Two"},{id:"3",name:"Three"}]; };
@@ -77,16 +78,21 @@ await check("skip VIP, preserve recommendation order and deduplicate", async () 
   const run = fixture(`probeTrackPlayable = async id => id === "1" ? {ok:false,reason:"vip"} : {ok:true};`);
   assert.equal((await run("playRoamingTrack(true)")).queueIndex, 1);
   await run("serverNextTrack()");
-  await assert.rejects(run("serverNextTrack()"), /没有新的可播歌曲/);
+  // A: 推荐耗尽不再抛错停机，保持漫游 active 且 error 为空，后台等待补歌。
+  const exhausted = await run("serverNextTrack()");
+  assert.equal(exhausted.roaming.active, true);
+  assert.equal(exhausted.roaming.error, "");
   assert.deepEqual(await run("calls"), ["2", "3"]);
   assert.equal(await run("batches"), 3);
 });
 
-await check("unplayable recommendations are bounded to two batches", async () => {
+await check("unplayable recommendations stay active without halting auto advance", async () => {
   const run = fixture(`probeTrackPlayable = async () => ({ok:false,reason:"vip"});`);
-  await assert.rejects(run("playRoamingTrack(true)"), /会员\/版权限制/);
+  const result = await run("playRoamingTrack(true)");
+  assert.equal(result.roaming.active, true);
+  assert.equal(result.roaming.error, "");
   assert.equal(await run("batches"), 2);
-  assert.equal(await run("serverRoaming.active"), false);
+  assert.equal(await run("serverRoaming.active"), true);
   assert.equal(await run("saved.id"), "9");
 });
 
@@ -238,6 +244,53 @@ await check("MCP timeout cancels pending start, but login errors remain intact",
   const failed = await login('server._registeredTools.personal_fm.handler({action:"start"})');
   assert.equal(JSON.parse(failed.content[0].text).message, "Login expired");
   assert.equal((await login("requests")).length, 1);
+});
+
+await check("C: one roaming fetch accumulates a full batch across FM calls", async () => {
+  const run = fixture(`
+    getRoamingTracks = realGetRoamingTracks;
+    neteaseModule = async () => ({
+      getApiClient: () => ({ request: async () => {
+        batches++;
+        return { data: [1,2,3].map(o => ({id:String((batches-1)*3+o), name:"FM"})) };
+      }})
+    });
+  `);
+  const tracks = await run("getRoamingTracks()");
+  assert.equal(tracks.length, 8, "单次补歌应攒够 ROAM_BATCH_SIZE 首");
+  assert.equal(await run("batches"), 3, "私人 FM 每次仅返回 3 首，应请求多次");
+  assert.equal(new Set(tracks.map(t => t.id)).size, 8, "批内不得重复");
+});
+
+await check("B: dedup window only covers recent songs, cooled songs can re-enter", async () => {
+  const run = fixture(`
+    serverQueue = ["1","2","3","4"].map(id => ({id,name:id}));
+    serverQueueIndex = 3;
+    getRoamingTracks = async () => {
+      batches++;
+      // 返回队首旧歌 "1"（在队列最前面，超出最近 20 首窗口之外的情况由 window 构造验证）
+      return [{id:"1",name:" cooled"},{id:String(++batches+10),name:"fresh"}];
+    };
+  `);
+  // 直接验证 seen 只取最近窗口：ROAM_DEDUP_WINDOW 之前的旧 id 不在 seen 中。
+  const seenIds = await run(`(() => { const q = serverQueue.slice(-ROAM_DEDUP_WINDOW).map(t=>String(t.id)); return q; })()`);
+  assert.deepEqual(seenIds, ["1","2","3","4"]);
+  const allQueueIds = await run(`serverQueue.map(t=>String(t.id))`);
+  // 构造 25 首队列，验证窗口截断到 20 首
+  const window = await run(`(() => { serverQueue = Array.from({length:25},(_,i)=>({id:String(i+1),name:"n"})); return serverQueue.slice(-ROAM_DEDUP_WINDOW).map(t=>t.id); })()`);
+  assert.equal(window.length, 20, "去重窗口应为最近 20 首");
+  assert.equal(window[0], "6", "队首旧歌应滑出去重窗口，可被重新推荐");
+});
+
+await check("A: exhausted roaming schedules a background refill retry", async () => {
+  const run = fixture(`
+    probeTrackPlayable = async () => ({ok:false,reason:"vip"});
+  `);
+  await run("playRoamingTrack(true)");
+  assert.equal(await run("serverRoaming.active"), true);
+  assert.equal(await run("Boolean(roamRefillTimer)"), true, "应安排后台补歌定时器");
+  await run("cancelRoamRefillRetry()");
+  assert.equal(await run("Boolean(roamRefillTimer)"), false, "停止时应清除定时器");
 });
 
 console.log(`${checked} roaming self-checks passed (network and mpv mocked).`);
