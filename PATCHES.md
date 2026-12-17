@@ -1,5 +1,14 @@
 # 莲心本地补丁记录（PATCHES）
 
+## 私人漫游（2026-11-09）
+
+- 修改位于本项目 `src/server.js`，无需修改全局 `neteasecli`：复用已登录的 API client 调用 `/v1/radio/get`。
+- 新增 `personal_fm` MCP 工具及 `/api/roaming/start`、`/api/roaming/stop` HTTP 路由；已有 next/prev、队尾自动续播接入私人推荐队列。
+- 有界补歌、最多 100 首历史去重、实时可播性检查、失败停自动推进、退出与排队操作取消保护；停止播放器使用播放锁，避免未完成漫游再次启动播放。
+- 状态增加 `roaming.active/error`。普通播放/队列修改/循环模式切换退出漫游，退出保留当前播放。
+- `npm run check:roaming` 是隔离逻辑检查；`npm run smoke:roaming` 使用真实账号和 mpv 验证推荐、切歌、队尾补歌，运行前须结束已有音乐会话。
+- 莲心的 UI、Python 桥与聊天技能接入记录见主项目 `docs/莲心音乐空间私人漫游_20261109.md`。
+
 > 本文件记录针对 neteasecli / mpv 的本地化补丁，用于团队与后续升级时快速找回。
 > ⚠️ `npm update neteasecli` 会覆盖全局包改动，升级后需重新打补丁。
 

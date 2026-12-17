@@ -31,6 +31,8 @@ let serverOffQueue = false;    // 当前在播队列外临时曲目（手动切�
 let serverPlayMode = "sequence"; // "sequence" | "shuffle" | "single"
 let serverShuffleOrder = [];
 let serverStateVersion = 0;
+let serverRoaming = { active: false, error: "" };
+let roamingGeneration = 0;
 let controlOperation = Promise.resolve();
 let lastAutoAdvanceAt = 0;      // ??????????? 8765 ??????????
 const AUTO_ADVANCE_DEDUP_MS = 2500;
@@ -210,6 +212,7 @@ async function writeState(state) {
 }
 
 async function clearState() {
+  stopRoaming();
   try {
     await fs.unlink(statePath);
   } catch {
@@ -370,11 +373,14 @@ async function stopActivePlaybackStrict() {
 }
 
 async function stopPlaybackBestEffort() {
-  clearPendingPlaybackState();
-  clearReplayRequestGuard();
-  const stopResult = await stopActivePlaybackStrict();
-  await clearState();
-  return stopResult;
+  stopRoaming();
+  return withPlaybackLock(async () => {
+    clearPendingPlaybackState();
+    clearReplayRequestGuard();
+    const stopResult = await stopActivePlaybackStrict();
+    await clearState();
+    return stopResult;
+  });
 }
 
 async function stopActivePlaybackBestEffort() {
@@ -786,16 +792,16 @@ async function getPlaylistPageData(offset = 0, limit = 24) {
   const start = Math.max(0, Number(offset || 0));
   const count = Math.max(1, Math.min(50, Number(limit || 24)));
   const page = playlists.slice(start, start + count);
-  const details = await Promise.all(page.map((playlist) => (
-    getPlaylistDetail(playlist.id, 1).catch(() => null)
-  )));
   return {
     success: true,
     offset: start,
     limit: count,
     total: playlists.length,
     hasMore: start + page.length < playlists.length,
-    playlists: page.map((playlist, index) => normalizePlaylistCard(playlist, details[index])),
+    // 列表卡片所需的封面色/曲目数/创建者已经由 /user/playlist 返回。
+    // 不再为每张卡片额外拉一次 n=100000 的完整歌单详情，否则一页 24 个歌单
+    // 会并发发起 24 次重请求，播放繁忙时极易把 8765 拖到超时。
+    playlists: page.map((playlist) => normalizePlaylistCard(playlist)),
   };
 }
 
@@ -806,16 +812,13 @@ async function getRecommendedPlaylistPageData(offset = 0, limit = 14) {
   const start = Math.max(0, Number(offset || 0));
   const count = Math.max(1, Math.min(50, Number(limit || 14)));
   const page = recommended.slice(start, start + count);
-  const details = await Promise.all(page.map((playlist) => (
-    getPlaylistDetail(playlist.id, 1).catch(() => null)
-  )));
   return {
     success: true,
     offset: start,
     limit: count,
     total: recommended.length,
     hasMore: start + page.length < recommended.length,
-    playlists: page.map((playlist, index) => normalizePlaylistCard(playlist, details[index])),
+    playlists: page.map((playlist) => normalizePlaylistCard(playlist)),
   };
 }
 
@@ -840,20 +843,14 @@ async function getDashboardData() {
     getLikedTracks(36),
   ]);
   const topPlaylists = playlists.slice(0, 24);
-  const details = await Promise.all(topPlaylists.map((playlist) => (
-    getPlaylistDetail(playlist.id, 1).catch(() => null)
-  )));
   const creator = topPlaylists[0]?.creator ?? "";
   const recommendedSource = playlists
     .filter((playlist) => playlist.creator && playlist.creator !== creator)
     .slice(0, 12);
-  const recommendedDetails = await Promise.all(recommendedSource.map((playlist) => (
-    getPlaylistDetail(playlist.id, 1).catch(() => null)
-  )));
-  const recommended = recommendedSource.map((playlist, index) => normalizePlaylistCard(playlist, recommendedDetails[index]));
+  const recommended = recommendedSource.map((playlist) => normalizePlaylistCard(playlist));
   return {
     success: true,
-    playlists: topPlaylists.map((playlist, index) => normalizePlaylistCard(playlist, details[index])),
+    playlists: topPlaylists.map((playlist) => normalizePlaylistCard(playlist)),
     playlist_total: playlists.length,
     playlist_has_more: topPlaylists.length < playlists.length,
     recommended_playlists: recommended,
@@ -1307,6 +1304,7 @@ function recordPlaybackInQueue(state, { wholeQueue = null } = {}) {
 }
 
 function buildQueueResponse(state) {
+  state ??= {};
   return {
     success: true,
     stateVersion: serverStateVersion,
@@ -1314,13 +1312,86 @@ function buildQueueResponse(state) {
     lyrics: state.lyrics ?? [],
     position: 0,
     duration: Number(state.durationMs ?? 0) / 1000,
-    active: true,
+    active: Boolean(state.id),
     paused: false,
     queueIndex: serverQueueIndex,
     queue: serverQueue,
     playOrder: serverPlayMode === "shuffle" ? serverShuffleOrder : [],
     mode: serverPlayMode,
+    roaming: serverRoaming,
   };
+}
+
+function stopRoaming() {
+  roamingGeneration += 1;
+  if (serverRoaming.active || serverRoaming.error) {
+    serverRoaming = { active: false, error: "" };
+    bumpServerState();
+  }
+}
+
+async function getRoamingTracks() {
+  const module = await neteaseModule(neteaseCliClientModule);
+  const result = await module.getApiClient().request("/v1/radio/get", {}, { crypto: "weapi" });
+  if (!Array.isArray(result?.data) || !result.data.length) {
+    throw new Error("私人漫游未返回歌曲，请检查网易云登录状态或稍后重试");
+  }
+  return result.data.slice(0, 3).filter((track) => /^\d+$/.test(String(track?.id ?? ""))).map((track) => ({
+    ...normalizeTrack(track),
+    coverUrl: track.album?.picUrl ?? track.al?.picUrl ?? "",
+  }));
+}
+
+async function playRoamingTrack(restart = false, trigger = "manual") {
+  if (restart && serverRoaming.active) {
+    const state = await readState();
+    if (state?.id) return buildQueueResponse(state);
+  }
+  const generation = roamingGeneration;
+  const queue = restart ? [] : [...serverQueue];
+  let index = restart ? -1 : serverQueueIndex;
+  const seen = new Set(queue.map((track) => String(track.id)));
+  try {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (index + 1 >= queue.length) {
+        for (const track of await getRoamingTracks()) {
+          if (seen.has(track.id)) continue;
+          seen.add(track.id);
+          queue.push(queueEntryFromState(track));
+        }
+      }
+      if (generation !== roamingGeneration) throw new Error("漫游操作已取消");
+      const candidates = queue.slice(index + 1, index + 4);
+      const probes = await Promise.all(candidates.map((track) => probeTrackPlayable(track.id)));
+      const selected = probes.findIndex((probe) => probe.ok);
+      if (selected >= 0) {
+        if (generation !== roamingGeneration) throw new Error("漫游操作已取消");
+        const selectedIndex = index + 1 + selected;
+        const trimmed = Math.max(0, queue.length - 100);
+        const state = await playTrackById(candidates[selected].id, {
+          wholeQueue: queue.slice(trimmed), alreadyChecked: true, keepRoaming: true, roamingToken: generation, trigger,
+        });
+        if (generation !== roamingGeneration) throw new Error("漫游操作已取消");
+        serverQueueIndex = selectedIndex - trimmed;
+        serverPlayMode = "sequence";
+        serverShuffleOrder = [];
+        if (generation === roamingGeneration) serverRoaming = { active: true, error: "" };
+        playerStatusCache = null;
+        bumpServerState();
+        return buildQueueResponse(state);
+      }
+      const failure = probes.find((probe) => probe.reason !== "vip");
+      if (failure) throw new Error(failure.message || "漫游歌曲可播性检查失败，请检查网络");
+      index += candidates.length;
+    }
+    throw new Error("本轮漫游没有新的可播歌曲（重复推荐或会员/版权限制），请稍后重试");
+  } catch (error) {
+    if (generation === roamingGeneration) {
+      serverRoaming = { active: false, error: String(error.message ?? error) };
+      bumpServerState();
+    }
+    throw error;
+  }
 }
 
 async function playFirstPlayableInQueue(trigger = "manual") {
@@ -1343,6 +1414,8 @@ async function playFirstPlayableInQueue(trigger = "manual") {
 }
 
 async function serverNextTrack(trigger = "manual") {
+  if (trigger === "auto" && serverRoaming.error) return buildQueueResponse(await readState());
+  if (serverRoaming.active) return playRoamingTrack(false, trigger);
   const state = await readState();
   const currentId = state?.id ? String(state.id) : "";
   if (!serverQueue.length || !currentId) {
@@ -1378,6 +1451,18 @@ async function serverNextTrack(trigger = "manual") {
 async function serverPrevTrack(trigger = "manual") {
   const state = await readState();
   const currentId = state?.id ? String(state.id) : "";
+  if (serverRoaming.active && currentId) {
+    const generation = roamingGeneration;
+    const status = await getPlayerStatus({ fresh: true });
+    if (generation !== roamingGeneration) throw new Error("漫游操作已取消");
+    if (Number(status?.data?.position ?? 0) > 3 || serverQueueIndex <= 0) {
+      return buildQueueResponse(await replayCurrentTrackFromStart(currentId));
+    }
+    const previousIndex = serverQueueIndex - 1;
+    const played = await playTrackById(serverQueue[previousIndex].id, { keepRoaming: true, roamingToken: generation, trigger });
+    serverQueueIndex = previousIndex;
+    return buildQueueResponse(played);
+  }
   if (!serverQueue.length || !currentId) {
     if (currentId) {
       const replay = await replayCurrentTrackFromStart(currentId);
@@ -1414,9 +1499,11 @@ async function serverPrevTrack(trigger = "manual") {
   return buildQueueResponse(played);
 }
 
-async function playTrackById(id, { quality = "exhigh", style = "", wholeQueue = null, alreadyChecked = false, preloadedUrl = null, trigger = "playlist" } = {}) {
+async function playTrackById(id, { quality = "exhigh", style = "", wholeQueue = null, alreadyChecked = false, preloadedUrl = null, trigger = "playlist", keepRoaming = false, roamingToken = null } = {}) {
+  if (!keepRoaming) stopRoaming();
   const _pt0 = Date.now();
   return withPlaybackLock(async () => {
+    if (roamingToken !== null && roamingToken !== roamingGeneration) throw new Error("漫游操作已取消");
     if (!alreadyChecked) {
       await assertTrackPlayable(id, quality);
     }
@@ -1454,10 +1541,6 @@ async function playTrackById(id, { quality = "exhigh", style = "", wholeQueue = 
       };
     })();
     const state = await metaPromise;
-    pendingPlaybackState = { ...state, pendingMode: "playback_start", pendingSince: Date.now() };
-    pendingPlaybackExpiresAt = Date.now() + 60000;
-    clearReplayRequestGuard();
-    await writeState({ ...state, active: false });
     try {
       const [playerModule, trackModule] = await Promise.all([
         neteaseModule(neteaseCliPlayerModule),
@@ -1467,8 +1550,14 @@ async function playTrackById(id, { quality = "exhigh", style = "", wholeQueue = 
         clearPreloadedTrack();
       }
       const url = preloadedUrl || (await trackModule.getTrackUrl(String(id), quality));
+      if (roamingToken !== null && roamingToken !== roamingGeneration) throw new Error("漫游操作已取消");
+      pendingPlaybackState = { ...state, pendingMode: "playback_start", pendingSince: Date.now() };
+      pendingPlaybackExpiresAt = Date.now() + 60000;
+      clearReplayRequestGuard();
+      await writeState({ ...state, active: false });
       await playerModule.mpvPlayer.load(url, `${state.name} - ${state.artist}`);
       await ensurePlayerVolume(playerModule);   // 音量记忆：新曲播放后恢复记忆音量，避免回到最大声
+      if (roamingToken !== null && roamingToken !== roamingGeneration) throw new Error("漫游操作已取消");
       await writeState({ ...state, active: true });
       recordPlaybackInQueue(state, { wholeQueue });
       bumpServerState();
@@ -4407,7 +4496,7 @@ async function handleWebApi(req, res) {
     }
     if (req.method === "GET" && url.pathname === "/api/status") {
       const [status, state] = await Promise.all([getPlayerStatus(), readState()]);
-      jsonResponse(res, 200, { success: true, stateVersion: serverStateVersion, status: status.data, playback: state ? playbackInfo(state) : null, listening: state });
+      jsonResponse(res, 200, { success: true, stateVersion: serverStateVersion, roaming: serverRoaming, status: status.data, playback: state ? playbackInfo(state) : null, listening: state });
       return;
     }
     if (req.method === "GET" && url.pathname === "/api/dashboard") {
@@ -4493,6 +4582,7 @@ async function handleWebApi(req, res) {
         jsonResponse(res, 400, { success: false, message: "id is required" });
         return;
       }
+      stopRoaming();
       const cachedState = await readState();
       let state;
       if (cachedState?.id && String(cachedState.id) === id) {
@@ -4543,13 +4633,33 @@ async function handleWebApi(req, res) {
       return;
     }
 
+    if (req.method === "POST" && ["/api/roaming/start", "/api/roaming/stop"].includes(url.pathname)) {
+      if (!validateWebPlaybackClient(req)) {
+        jsonResponse(res, 409, { success: false, message: "Ignored playback request from an older web player tab" });
+        return;
+      }
+      let result;
+      if (url.pathname === "/api/roaming/start") {
+        const generation = roamingGeneration;
+        result = await serializeControl(() => {
+          if (generation !== roamingGeneration) throw new Error("漫游操作已取消");
+          return playRoamingTrack(true);
+        });
+      } else {
+        stopRoaming();
+        result = { success: true, stateVersion: serverStateVersion, roaming: serverRoaming };
+      }
+      jsonResponse(res, 200, result);
+      return;
+    }
     if (req.method === "GET" && url.pathname === "/api/queue") {
-      jsonResponse(res, 200, { success: true, stateVersion: serverStateVersion, queue: serverQueue, index: serverQueueIndex, mode: serverPlayMode, playOrder: serverPlayMode === "shuffle" ? serverShuffleOrder : [] });
+      jsonResponse(res, 200, { success: true, stateVersion: serverStateVersion, roaming: serverRoaming, queue: serverQueue, index: serverQueueIndex, mode: serverPlayMode, playOrder: serverPlayMode === "shuffle" ? serverShuffleOrder : [] });
       return;
     }
     if (req.method === "POST" && url.pathname === "/api/queue") {
       const body = await readRequestJson(req);
       if (Array.isArray(body.tracks)) {
+        stopRoaming();
         serverQueue = body.tracks.map(queueEntryFromState).filter((t) => t.id);
         serverQueueIndex = serverQueue.length ? Math.max(0, Math.min(serverQueue.length - 1, Number(body.index ?? 0) || 0)) : -1;
         serverOffQueue = false;
@@ -4561,6 +4671,7 @@ async function handleWebApi(req, res) {
     }
     if (req.method === "POST" && url.pathname === "/api/play-mode") {
       const body = await readRequestJson(req);
+      stopRoaming();
       serverPlayMode = body.mode === "single" ? "single" : body.mode === "shuffle" ? "shuffle" : "sequence";
       if (serverPlayMode === "shuffle") resetShuffleOrder(serverQueueIndex);
       else serverShuffleOrder = [];
@@ -4663,10 +4774,7 @@ async function handleWebApi(req, res) {
         jsonResponse(res, 409, { success: false, message: "Ignored playback request from an older web player tab" });
         return;
       }
-      clearPendingPlaybackState();
-      clearReplayRequestGuard();
-      const result = await stopActivePlaybackStrict();
-      await clearState();
+      const result = await stopPlaybackBestEffort();
       playerStatusCache = null;
       jsonResponse(res, 200, { success: true, result });
       return;
@@ -4942,6 +5050,29 @@ server.registerTool("next_song", {
   }
 });
 
+server.registerTool("personal_fm", {
+  title: "私人漫游",
+  description: "Start continuous personalized NetEase private FM recommendations, or stop roaming without stopping the current song. Uses the shared local web player.",
+  inputSchema: { action: z.enum(["start", "stop"]).default("start") },
+}, async ({ action }) => {
+  try {
+    const response = await fetch(`http://127.0.0.1:${webPlayerPort ?? 8765}/api/roaming/${action}`, {
+      method: "POST", headers: { "Content-Type": "application/json", "X-Lianxin-Bridge": "1" },
+      body: "{}", signal: AbortSignal.timeout(action === "stop" ? 3000 : 180000),
+    });
+    const result = await response.json();
+    if (!response.ok || !result.success) throw new Error(result.message || "私人漫游操作失败");
+    return textResult(result);
+  } catch (error) {
+    if (action === "start" && error.name === "TimeoutError") {
+      await fetch(`http://127.0.0.1:${webPlayerPort ?? 8765}/api/roaming/stop`, {
+        method: "POST", headers: { "X-Lianxin-Bridge": "1" }, signal: AbortSignal.timeout(3000),
+      }).catch(() => {});
+    }
+    return failResult(String(error.message ?? error));
+  }
+});
+
 server.registerTool("pause", {
   title: "Pause playback",
   description: "Pause current neteasecli/mpv playback.",
@@ -5071,6 +5202,73 @@ async function selfTest() {
   console.log(JSON.stringify(env, null, 2));
 }
 
+async function smokeRoaming() {
+  const { default: assert } = await import("node:assert/strict");
+  const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
+  const { InMemoryTransport } = await import("@modelcontextprotocol/sdk/inMemory.js");
+  assert.equal(await countMpvProcesses(), 0, "请先结束现有 mpv 播放，再运行漫游实播自检");
+  assert.equal(await isPortListening(8765), false, "请先退出现有音乐服务，再运行漫游实播自检");
+  const original = await fs.readFile(statePath).catch(() => null);
+  const client = new Client({ name: "roaming-smoke", version: "1.0.0" });
+  try {
+    const web = await startWebPlayer(0);
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+    const request = async (route, body) => {
+      const response = await fetch(`${web.url}api/${route}`, {
+        method: body === undefined ? "GET" : "POST",
+        headers: { "Content-Type": "application/json", "X-Lianxin-Bridge": "1" },
+        body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(180000),
+      });
+      const result = await response.json();
+      assert.ok(response.ok && result.success, result.message || `HTTP ${response.status}`);
+      return result;
+    };
+    const first = await request("roaming/start", {});
+    assert.equal(first.roaming.active, true);
+    const repeated = await client.callTool({ name: "personal_fm", arguments: { action: "start" } });
+    const repeatedResult = JSON.parse(repeated.content[0].text);
+    assert.equal(repeatedResult.success, true);
+    assert.equal(repeatedResult.playback.id, first.playback.id);
+    await delay(1500);
+    const playing = await getPlayerStatus({ fresh: true });
+    assert.ok(playing.data.position > 0 && !playing.data.paused, "mpv 进度没有推进");
+    const next = await request("next", {});
+    assert.notEqual(next.playback.id, first.playback.id);
+    let queue = await request("queue");
+    for (let count = 0; count < 2 && queue.index < queue.queue.length - 1; count++) {
+      await request("next", {});
+      queue = await request("queue");
+    }
+    assert.equal(queue.index, queue.queue.length - 1);
+    const beforeAuto = await readState();
+    await request("seek", { seconds: Math.ceil(beforeAuto.durationMs / 1000) });
+    await delay(3000);
+    await maybeServerAutoAdvance();
+    const afterAuto = await readState();
+    assert.notEqual(afterAuto.id, beforeAuto.id, "到达队尾后没有自动补歌");
+    assert.equal(serverRoaming.active, true);
+    const stopped = await client.callTool({ name: "personal_fm", arguments: { action: "stop" } });
+    assert.equal(JSON.parse(stopped.content[0].text).success, true);
+    assert.equal(serverRoaming.active, false);
+    assert.equal((await readState()).id, afterAuto.id);
+    assert.equal((await getPlayerStatus({ fresh: true })).data.paused, false);
+    console.log(JSON.stringify({ success: true, first: first.playback.id, next: next.playback.id,
+      beforeAuto: beforeAuto.id, afterAuto: afterAuto.id, position: playing.data.position,
+      queueLength: serverQueue.length, stoppedWithoutClearingSong: true, mcpInMemoryRoundTrip: true }));
+  } finally {
+    stopRoaming();
+    await client.close();
+    const player = await neteaseModule(neteaseCliPlayerModule);
+    await player.mpvPlayer.stop().catch(() => {});
+    clearPendingPlaybackState();
+    if (webPlayerServer) await new Promise(resolve => webPlayerServer.close(resolve));
+    if (original) await fs.writeFile(statePath, original);
+    else await fs.unlink(statePath).catch(() => {});
+  }
+}
+
 // 服务端自动下一首：周期检查当前曲目是否已播完（mpv 退出或 position 到结尾），
 // 命中则自动调用 serverNextTrack()。修复"mpv 播完即退出导致页面/桥接检测不到结尾"的问题。
 // 用 lastAutoAdvanceAt 与 /api/next auto 共用去重窗口，避免与手动切歌/页面 autoAdvance 重复。
@@ -5091,6 +5289,7 @@ function usePreloadedTrack(id, quality) {
 }
 // P3-2: background-prefetch next playable track stream URL near end (non-blocking)
 async function maybePreloadNextTrack(state, sd) {
+  if (serverRoaming.active || serverRoaming.error) return;
   if (preloadInFlight || preloadedUrl) return;
   if (serverPlayMode === "single") return;
   if (serverQueue.length <= 1) return;
@@ -5128,7 +5327,13 @@ async function maybeServerAutoAdvance() {
   serverAutoAdvanceRunning = true;
   try {
     const state = await readState();
-    if (!state?.active || !state?.id || serverQueue.length <= 1) return;
+    if (!state?.active || !state?.id || serverRoaming.error || (!serverRoaming.active && serverQueue.length <= 1)) return;
+    const generation = roamingGeneration;
+    const advance = () => serializeControl(async () => {
+      const latest = await readState();
+      if (generation !== roamingGeneration || latest?.id !== state.id || latest?.startedAt !== state.startedAt) return;
+      return serverNextTrack("auto");
+    });
     const now = Date.now();
     if (now - lastAutoAdvanceAt < AUTO_ADVANCE_DEDUP_MS) return;
     // 复用共享的 player status 缓存（900ms），避免自动 next 检查额外产生 neteasecli 子进程调用
@@ -5147,7 +5352,7 @@ async function maybeServerAutoAdvance() {
         await replayCurrentTrackFromStart(state.id);
       } else {
         console.error(`[netease-mcp] 服务端自动下一首（结尾）：${state.name}`);
-        await serverNextTrack("auto");
+        await advance();
       }
       return;
     }
@@ -5163,7 +5368,7 @@ async function maybeServerAutoAdvance() {
         await replayCurrentTrackFromStart(state.id);
       } else {
         console.error(`[netease-mcp] 服务端自动下一首（mpv已停止）：${state.name}`);
-        await serverNextTrack("auto");
+        await advance();
       }
       return;
     }
@@ -5175,6 +5380,10 @@ async function maybeServerAutoAdvance() {
 }
 
 async function main() {
+  if (process.argv.includes("--smoke-roaming")) {
+    await smokeRoaming();
+    return;
+  }
   if (process.argv.includes("--self-test")) {
     await selfTest();
     return;

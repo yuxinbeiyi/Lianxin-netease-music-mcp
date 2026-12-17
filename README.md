@@ -12,10 +12,40 @@ This project is not an official NetEase Cloud Music MCP and is not affiliated wi
 
 - 搜索并播放网易云音乐歌曲
 - 暂停、继续、停止、切歌
+- 私人漫游：使用已登录账号的私人 FM 推荐，播完自动补歌；退出保留当前歌曲和队列
 - 打开本地 Web 播放器：`http://127.0.0.1:8765/`
 - 显示歌词、歌单、喜欢的音乐和黑胶播放页
 - 在 AI 回复前读取当前歌曲、曲风、歌手和当前歌词上下文
 - 结束听歌时一键停止 `mpv` 并关闭本次 Web 播放器
+
+## 私人漫游（2026-11-09）
+
+- MCP：调用 `personal_fm`，参数 `action` 为 `start` 或 `stop`，默认 `start`。
+- HTTP：`POST /api/roaming/start` 开始，`POST /api/roaming/stop` 退出；请求体为 `{}`。
+- `/api/status`、`/api/queue` 返回 `roaming: { active, error }`；原有 `/api/next` 在漫游期间自动续荐。
+- 新版莲心音乐空间工具栏提供「私人漫游 / 退出漫游」按钮；聊天工具支持 `roam-start` / `roam-stop`。
+- 推荐通过现有 `neteasecli` 的登录态读取 `/v1/radio/get`，无需额外服务或依赖。默认私人 FM 不等于官方客户端的全部「漫游场景」玩法。
+- 每次推进最多拉取两批、每批最多三首；按推荐顺序跳过会员/版权受限歌曲。网络、登录失败明确报错，停止漫游自动推进，不无限重试。
+- 最近队列最多保留 100 首并按 ID 去重；重复推荐或本轮均不可播时显示错误，可重新开启。
+- 退出只关闭持续推荐，不暂停当前歌曲、不清空队列；普通点播、替换/编辑队列或切换循环模式也会退出。重新开启会替换当前队列，不恢复漫游前的歌单。
+- 不调用喜欢、不喜欢或垃圾桶接口；下一首不等于「不喜欢」。漫游开关不跨服务重启保存。
+- MCP 漫游工具通过共享 HTTP 播放器执行，避免多个 stdio 实例各自维护漫游队列；其他旧 MCP 工具的多进程同步机制不在本次改动范围。
+
+自检：
+
+```powershell
+npm run check
+npm run check:roaming
+npm run smoke
+```
+
+`check:roaming` 为断网、版权、取消、自动补歌等逻辑的隔离自检，不产生真实播放。
+
+```powershell
+npm run smoke:roaming
+```
+
+`smoke:roaming` 会短暂播放真实音乐，跳到曲尾检查自动补歌，并通过 MCP SDK 的内存传输检查工具调用。先退出音乐服务并结束 mpv；脚本拒绝占用正在使用的播放器，结束时关闭自己创建的服务/播放器并恢复原曲目状态文件。它不启动莲心 Python 后端或 React，也不连接外部 stdio 客户端，不代表完整界面端到端验收。
 
 ## 环境要求
 
@@ -476,4 +506,3 @@ node .\src\server.js --web-player --port 8765
 ```powershell
 npm start
 ```
-

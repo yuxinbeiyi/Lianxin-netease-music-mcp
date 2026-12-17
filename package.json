@@ -13,7 +13,9 @@
   "scripts": {
     "start": "node src/server.js",
     "check": "node --check src/server.js",
-    "smoke": "node scripts/smoke.js"
+    "smoke": "node scripts/smoke.js",
+    "check:roaming": "node scripts/check-roaming.js",
+    "smoke:roaming": "node src/server.js --smoke-roaming"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.18.0",
