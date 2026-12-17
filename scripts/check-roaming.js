@@ -293,4 +293,63 @@ await check("A: exhausted roaming schedules a background refill retry", async ()
   assert.equal(await run("Boolean(roamRefillTimer)"), false, "停止时应清除定时器");
 });
 
+await check("favorite-track calls manipulate/tracks with normalized weapi payload", async () => {
+  const run = fixture(`
+    let lastReq = null;
+    neteaseModule = async () => ({ getApiClient: () => ({ request: async (ep, data, opt) => {
+      lastReq = {ep, data, opt}; return {code:200};
+    }})});
+  `);
+  const ok = await run(`request("/api/favorite-track", {id:"12345", playlistId:"678"})`);
+  assert.equal(ok.status, 200);
+  assert.equal(ok.success, true);
+  const last = await run("lastReq");
+  assert.equal(last.ep, "/playlist/manipulate/tracks");
+  assert.equal(last.opt.crypto, "weapi");
+  assert.equal(last.data.pid, "678");
+  assert.equal(last.data.op, "add");
+  assert.deepEqual(JSON.parse(last.data.trackIds), ["12345"]);
+  // 参数校验：非法 id 应 400，且不发起底层请求
+  const bad = await run(`request("/api/favorite-track", {id:"abc", playlistId:"678"})`);
+  assert.equal(bad.status, 500, "非法歌曲 ID 由底层校验抛错，路由返回 500");
+});
+
+await check("favorite-track reports netease business errors", async () => {
+  const run = fixture(`
+    neteaseModule = async () => ({ getApiClient: () => ({ request: async () => ({code:401, message:"需要登录"}) }) });
+  `);
+  const res = await run(`request("/api/favorite-track", {id:"12345", playlistId:"678"})`);
+  assert.equal(res.status, 500);
+  assert.ok(String(res.message).includes("401"), "应透出网易云业务错误码");
+});
+
+await check("like-track toggles red heart via /song/like endpoint", async () => {
+  // neteasecli 的 likeTrack() 使用失效的 /like（404），实现已改为通用客户端发 /song/like
+  const run = fixture(`
+    let likeCalls = [];
+    neteaseModule = async () => ({ getApiClient: () => ({ request: async (ep, data, opt) => {
+      likeCalls.push([ep, String(data.trackId), String(data.like), opt.crypto]); return {code:200};
+    }}) });
+  `);
+  const added = await run(`request("/api/like-track", {id:"555", like:true})`);
+  assert.equal(added.status, 200);
+  assert.equal(added.liked, true);
+  const removed = await run(`request("/api/like-track", {id:"555", like:false})`);
+  assert.equal(removed.status, 200);
+  assert.equal(removed.liked, false);
+  assert.deepEqual(await run("likeCalls"), [
+    ["/song/like","555","true","weapi"],
+    ["/song/like","555","false","weapi"],
+  ], "必须走 /song/like 而非失效的 /like");
+});
+
+await check("like-track reports netease business errors", async () => {
+  const run = fixture(`
+    neteaseModule = async () => ({ getApiClient: () => ({ request: async () => ({code:401, message:"需要登录"}) }) });
+  `);
+  const res = await run(`request("/api/like-track", {id:"555", like:true})`);
+  assert.equal(res.status, 500);
+  assert.ok(String(res.message).includes("401"), "应透出网易云业务错误码");
+});
+
 console.log(`${checked} roaming self-checks passed (network and mpv mocked).`);

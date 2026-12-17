@@ -792,6 +792,46 @@ async function getLikedTracks(limit = 50) {
   return { tracks, total: ids.length };
 }
 
+// 把一首歌收藏到指定歌单。neteasecli 高层封装没有该写操作，
+// 因此使用通用 ApiClient.request 调用网易云 weapi 原始接口。
+async function addTrackToPlaylist(trackId, playlistId) {
+  const id = String(trackId ?? "").trim();
+  const pid = String(playlistId ?? "").trim();
+  if (!/^\d+$/.test(id)) throw new Error("无效的歌曲 ID");
+  if (!/^\d+$/.test(pid)) throw new Error("无效的歌单 ID");
+  const module = await neteaseModule(neteaseCliClientModule);
+  const client = module.getApiClient();
+  const result = await client.request("/playlist/manipulate/tracks", {
+    trackIds: JSON.stringify([id]),
+    pid,
+    op: "add",
+    imme: "true",
+  }, { crypto: "weapi" });
+  // 网易云在部分返回里用 code 表示业务失败（如 401 未登录、400 重复）
+  if (result && typeof result === "object" && result.code && result.code !== 200) {
+    throw new Error(`网易云返回错误 ${result.code}: ${result.message ?? result.msg ?? "未知错误"}`);
+  }
+  return result ?? { code: 200 };
+}
+
+// 红心收藏 / 取消收藏
+// 注意：neteasecli 的 likeTrack() 内部使用失效的 /like endpoint（网易云返回 404），
+// 实测正确的接口是 /song/like，因此这里直接用通用客户端走 weapi，不依赖底层封装。
+async function setTrackLike(trackId, like) {
+  const id = String(trackId ?? "").trim();
+  if (!/^\d+$/.test(id)) throw new Error("无效的歌曲 ID");
+  const module = await neteaseModule(neteaseCliClientModule);
+  const client = module.getApiClient();
+  const result = await client.request("/song/like", {
+    trackId: id,
+    like: Boolean(like) ? "true" : "false",
+  }, { crypto: "weapi" });
+  if (result && typeof result === "object" && result.code && result.code !== 200) {
+    throw new Error(`网易云返回错误 ${result.code}: ${result.message ?? result.msg ?? "未知错误"}`);
+  }
+  return { id, liked: Boolean(like) };
+}
+
 async function enrichTracks(tracks, limit = 30) {
   if (!await exists(neteaseCliTrackModule)) return tracks;
   const ids = tracks.slice(0, limit).map((track) => track.id).filter(Boolean);
@@ -4863,6 +4903,38 @@ async function handleWebApi(req, res) {
       const result = await stopPlaybackBestEffort();
       playerStatusCache = null;
       jsonResponse(res, 200, { success: true, result });
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/api/favorite-track") {
+      const body = await readRequestJson(req);
+      const id = String(body.id ?? body.trackId ?? "").trim();
+      const playlistId = String(body.playlistId ?? body.pid ?? "").trim();
+      if (!id || !playlistId) {
+        jsonResponse(res, 400, { success: false, message: "id 和 playlistId 均为必填" });
+        return;
+      }
+      try {
+        await addTrackToPlaylist(id, playlistId);
+        jsonResponse(res, 200, { success: true, id, playlistId });
+      } catch (error) {
+        jsonResponse(res, 500, { success: false, message: String(error.message ?? error) });
+      }
+      return;
+    }
+    if (req.method === "POST" && url.pathname === "/api/like-track") {
+      const body = await readRequestJson(req);
+      const id = String(body.id ?? body.trackId ?? "").trim();
+      if (!id) {
+        jsonResponse(res, 400, { success: false, message: "id 为必填" });
+        return;
+      }
+      const like = body.like === undefined ? true : Boolean(body.like);
+      try {
+        const result = await setTrackLike(id, like);
+        jsonResponse(res, 200, { success: true, ...result });
+      } catch (error) {
+        jsonResponse(res, 500, { success: false, message: String(error.message ?? error) });
+      }
       return;
     }
     jsonResponse(res, 404, { success: false, message: "Not found" });
